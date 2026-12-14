@@ -64,7 +64,10 @@
           @toggle-rag="store.toggleRag"
         />
 
-        <AsyncChatPanel :messages="store.messages" />
+        <section class="conversation-shell">
+          <WelcomePanel v-if="store.messageCount <= 1" />
+          <AsyncChatPanel v-else :messages="store.messages" />
+        </section>
 
         <div v-if="store.noticeMessage" class="notice-banner">{{ store.noticeMessage }}</div>
         <div v-if="store.errorMessage" class="error-banner">{{ store.errorMessage }}</div>
@@ -86,15 +89,20 @@
 </template>
 
 <script setup lang="ts">
-import { defineAsyncComponent, onMounted } from 'vue';
+import { defineAsyncComponent, h, onMounted } from 'vue';
 import ComposerPanel from '@/components/ComposerPanel.vue';
 import KnowledgePanel from '@/components/KnowledgePanel.vue';
 import SessionPanel from '@/components/SessionPanel.vue';
 import TopBar from '@/components/TopBar.vue';
+import WelcomePanel from '@/components/WelcomePanel.vue';
 import { useSpeechRecognition } from '@/composables/useSpeechRecognition';
 import { useChatStore } from '@/stores/chat';
 
-const AsyncChatPanel = defineAsyncComponent(() => import('@/components/ChatPanel.vue'));
+const AsyncChatPanel = defineAsyncComponent({
+  loader: () => import('@/components/ChatPanel.vue'),
+  loadingComponent: () => h('div', { class: 'conversation-empty', role: 'status' }, '正在加载对话…'),
+  errorComponent: () => h('div', { class: 'conversation-empty', role: 'alert' }, '对话加载失败，请刷新页面重试。')
+});
 
 const store = useChatStore();
 const speech = useSpeechRecognition((text) => {

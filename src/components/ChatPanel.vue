@@ -1,39 +1,30 @@
 <template>
-  <section class="conversation-shell">
-    <div v-if="messages.length <= 1" class="conversation-empty">
-      <div class="empty-hero">
-        <div class="hero-chip">agent工作台</div>
-        <h2>知识库工作台</h2>
-        <h3>让 Popo-agent 帮你找资料</h3>
-        <p>你可以直接聊天，也可以上传文档，让 Agent 自动调用后端工具完成向量检索与知识增强回答。</p>
-      </div>
-    </div>
-
-    <DynamicScroller
-      v-else
-      ref="scrollerRef"
-      class="conversation-scroller"
-      :items="messages"
-      :min-item-size="120"
-      key-field="id"
-    >
-      <template #default="{ item, index, active }">
-        <DynamicScrollerItem
-          :item="item"
-          :active="active"
-          :size-dependencies="[item.content, JSON.stringify(item.tools || []), JSON.stringify(item.citations || [])]"
-          :data-index="index"
-        >
-          <MessageCard :message="item" />
-        </DynamicScrollerItem>
-      </template>
-    </DynamicScroller>
-  </section>
+  <DynamicScroller
+    ref="scrollerRef"
+    class="conversation-scroller"
+    :items="messages"
+    :min-item-size="120"
+    key-field="id"
+  >
+    <template #default="{ item, index, active }">
+      <DynamicScrollerItem
+        :item="item"
+        :active="active"
+        :size-dependencies="[item.content, JSON.stringify(item.tools || []), JSON.stringify(item.citations || [])]"
+        :data-index="index"
+        emit-resize
+        @resize="restoreScrollPosition"
+      >
+        <MessageCard :message="item" @toggle-detail="rememberScrollPosition(item.id)" />
+      </DynamicScrollerItem>
+    </template>
+  </DynamicScroller>
 </template>
 
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue';
 import { DynamicScroller, DynamicScrollerItem } from 'vue-virtual-scroller';
+import 'vue-virtual-scroller/dist/vue-virtual-scroller.css';
 import type { ChatMessage } from '@/types/chat';
 import MessageCard from './MessageCard.vue';
 
@@ -42,6 +33,21 @@ const props = defineProps<{
 }>();
 
 const scrollerRef = ref<any>(null);
+
+// 虚拟列表会按整条消息的高度差补偿滚动，展开长引用时保持当前阅读位置。
+let detailAnchor: { id: string; top: number } | undefined;
+
+function rememberScrollPosition(id: string) {
+  detailAnchor = { id, top: scrollerRef.value.$el.scrollTop };
+}
+
+async function restoreScrollPosition(id: string | number) {
+  if (detailAnchor?.id !== id) return;
+  const { top } = detailAnchor;
+  detailAnchor = undefined;
+  await nextTick();
+  if (scrollerRef.value) scrollerRef.value.$el.scrollTop = top;
+}
 
 async function scrollToBottom() {
   await nextTick();
