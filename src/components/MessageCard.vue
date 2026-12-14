@@ -12,47 +12,139 @@
 
       <div class="message-content" v-html="html"></div>
 
-      <section v-if="message.tools?.length" class="tool-panel">
+      <section v-if="tools.length" class="tool-panel">
         <div class="source-header">
           <strong>工具调用</strong>
-          <span>{{ message.tools.length }} 次</span>
+          <span>{{ tools.length }} 次</span>
         </div>
-        <article v-for="tool in message.tools" :key="tool.id" class="tool-card">
+        <article v-for="tool in tools" :key="tool.id" class="tool-card">
           <div class="tool-topline">
-            <strong>{{ tool.name }}</strong>
-            <span :class="['tool-status', `tool-${tool.status}`]">{{ tool.status }}</span>
+            <strong>{{ tool.name === 'retrieve_knowledge' ? '知识库检索' : tool.name }}</strong>
+            <span :class="['tool-status', `tool-${tool.status}`]">{{ statusLabels[tool.status] }}</span>
           </div>
-          <pre>{{ JSON.stringify(tool.args, null, 2) }}</pre>
-          <p v-if="tool.result">{{ tool.result }}</p>
+          <dl v-if="tool.name === 'retrieve_knowledge'" class="retrieval-summary">
+            <template v-if="tool.args.query">
+              <dt>检索内容</dt>
+              <dd>{{ tool.args.query }}</dd>
+            </template>
+            <template v-if="tool.hits">
+              <dt>检索结果</dt>
+              <dd>命中 {{ tool.hits.count }} 条片段</dd>
+              <template v-if="tool.hits.titles.length">
+                <dt>命中文档</dt>
+                <dd>{{ tool.hits.titles.join('、') }}</dd>
+              </template>
+            </template>
+          </dl>
+          <p v-if="tool.summary" class="tool-summary">{{ tool.summary }}</p>
+          <details :open="expanded.has(tool.key)">
+            <summary @click.prevent="toggleDetail(tool.key)">原始调用数据</summary>
+            <pre v-if="expanded.has(tool.key)">{{ JSON.stringify(tool.raw, null, 2) }}</pre>
+          </details>
         </article>
       </section>
 
-      <section v-if="message.citations?.length" class="source-panel">
+      <section v-if="citations.length" class="source-panel">
         <div class="source-header">
           <strong>参考来源</strong>
-          <span>{{ message.citations.length }} 条命中</span>
+          <span>{{ citations.length }} 条命中</span>
         </div>
-        <article v-for="citation in message.citations" :key="citation.id" class="source-card">
+        <article v-for="citation in citations" :key="citation.id" class="source-card">
           <div class="source-title-line">
             <strong>{{ citation.title }}</strong>
-            <span v-if="citation.score">相关度 {{ citation.score }}</span>
+            <span v-if="citation.score != null">相关度 {{ citation.score }}</span>
           </div>
-          <p>{{ citation.snippet }}</p>
           <small>{{ citation.source }}</small>
+          <details v-if="citation.preview" class="citation-details" :open="expanded.has(citation.key)">
+            <summary @click.prevent="toggleDetail(citation.key)">
+              <span class="citation-preview">{{ citation.preview }}…</span>
+              <span class="expand-label">展开完整引用</span>
+              <span class="collapse-label">收起引用</span>
+            </summary>
+            <p>{{ citation.snippet }}</p>
+          </details>
+          <p v-else>{{ citation.snippet }}</p>
         </article>
       </section>
     </div>
   </article>
 </template>
 
+<script lang="ts">
+import type { ChatMessage, ToolInvocation, ToolStatus } from '@/types/chat';
+
+// 虚拟列表会回收卡片，按消息保存展开状态，消息释放后自动清理。
+const expandedByMessage = new WeakMap<ChatMessage, Set<string>>();
+</script>
+
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, reactive } from 'vue';
 import { renderMarkdown } from '@/services/markdown';
-import type { ChatMessage } from '@/types/chat';
 
 const props = defineProps<{
   message: ChatMessage;
 }>();
+const emit = defineEmits<{ 'toggle-detail': [] }>();
+
+const expanded = computed(() => {
+  let keys = expandedByMessage.get(props.message);
+  if (!keys) {
+    keys = reactive(new Set<string>());
+    expandedByMessage.set(props.message, keys);
+  }
+  return keys;
+});
+
+function toggleDetail(key: string) {
+  emit('toggle-detail');
+  const keys = expanded.value;
+  if (keys.has(key)) keys.delete(key);
+  else keys.add(key);
+}
+
+const statusLabels: Record<ToolStatus, string> = {
+  pending: '等待中',
+  running: '执行中',
+  success: '执行成功',
+  error: '执行失败'
+};
+
+function describeTool(tool: ToolInvocation) {
+  let result: unknown = tool.result;
+  if (typeof result === 'string' && result) {
+    try {
+      result = JSON.parse(result);
+    } catch {
+      // 工具失败时可能直接返回错误文本。
+    }
+  }
+  const payload = result && typeof result === 'object' ? result as Record<string, unknown> : null;
+  const matches = tool.name === 'retrieve_knowledge' && Array.isArray(payload?.citations)
+    ? payload.citations
+    : null;
+  const hits = matches && {
+    count: matches.length,
+    titles: [...new Set(matches.map(item => item?.title).filter(Boolean))]
+  };
+  const summary = typeof result === 'string' ? result
+    : typeof payload?.message === 'string' ? payload.message
+    : Array.isArray(payload?.documents) ? '共 ' + payload.documents.length + ' 份文档'
+    : '';
+  return {
+    ...tool,
+    key: 'tool:' + tool.id,
+    hits,
+    summary,
+    raw: { name: tool.name, args: tool.args, result }
+  };
+}
+
+const tools = computed(() => props.message.tools?.map(describeTool) ?? []);
+const citations = computed(() => (props.message.citations ?? []).map(citation => {
+  const snippet = citation.snippet.replace(/\r\n?/g, '\n').replace(/\t+/g, '　').trim();
+  const preview = snippet.length > 120 ? snippet.slice(0, 120).replace(/\s+/g, ' ').trim() : '';
+  return { ...citation, key: 'citation:' + citation.id, snippet, preview };
+}));
 
 const html = computed(() => renderMarkdown(props.message.content || (props.message.status === 'streaming' ? '正在思考中…' : '')));
 const roleLabel = computed(() => (props.message.role === 'assistant' ? 'Popo-agent知识库工作台' : '你'));

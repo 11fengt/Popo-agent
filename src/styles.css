@@ -551,6 +551,41 @@ button:disabled {
   color: var(--accent-strong);
 }
 
+.markdown-table {
+  margin: 0 0 1em;
+  overflow-x: auto;
+  border: 1px solid var(--panel-line-strong);
+  border-radius: 12px;
+}
+
+.markdown-table table {
+  width: 100%;
+  border-collapse: collapse;
+  line-height: 1.65;
+  text-align: left;
+}
+
+.markdown-table th,
+.markdown-table td {
+  min-width: 8em;
+  padding: 10px 14px;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  text-align: inherit;
+}
+
+.markdown-table th {
+  background: var(--panel-raised);
+}
+
+.markdown-table td {
+  border-top: 1px solid var(--panel-line);
+}
+
+.markdown-table :is(th, td) + :is(th, td) {
+  border-left: 1px solid var(--panel-line);
+}
+
 .message-content blockquote {
   margin-left: 0;
   padding-left: 16px;
@@ -598,6 +633,78 @@ button:disabled {
 
 .tool-status {
   font-size: 0.86rem;
+}
+
+.tool-panel,
+.source-panel {
+  margin-top: 18px;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.tool-topline,
+.source-title-line {
+  justify-content: space-between;
+}
+
+.retrieval-summary {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 14px;
+  margin: 12px 0;
+  line-height: 1.6;
+}
+
+.retrieval-summary dt,
+.source-card small {
+  color: var(--muted);
+}
+
+.retrieval-summary dd {
+  margin: 0;
+}
+
+.source-card small {
+  display: block;
+  margin-top: 6px;
+}
+
+.source-card p,
+.tool-summary {
+  margin: 10px 0 0;
+  white-space: pre-line;
+  line-height: 1.7;
+}
+
+.tool-card summary,
+.source-card summary {
+  margin-top: 10px;
+  color: var(--accent-strong);
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.tool-card pre {
+  max-height: 320px;
+  margin: 10px 0 0;
+  white-space: pre-wrap;
+}
+
+.citation-details summary {
+  list-style: none;
+}
+
+.citation-preview {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--text);
+  font-size: 1rem;
+  line-height: 1.7;
+}
+
+.citation-details[open] :is(.citation-preview, .expand-label),
+.citation-details:not([open]) .collapse-label {
+  display: none;
 }
 
 .tool-running {
@@ -709,7 +816,7 @@ button:disabled {
 
 .composer-input {
   width: 100%;
-  min-height: 104px;
+  min-height: 80px;
   padding: 8px 4px;
   border: 0;
   resize: vertical;
