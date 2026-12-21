@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, onScopeDispose, ref, shallowReactive } from 'vue';
 import {
   clearKnowledgeDocuments,
   deleteKnowledgeDocument,
@@ -7,7 +7,18 @@ import {
   streamAgentChat,
   uploadKnowledgeDocuments
 } from '@/services/qwen';
-import type { ChatMessage, ChatSession, KnowledgeDocument, QwenMessage, ToolInvocation } from '@/types/chat';
+import type { ApprovalRequest, ChatMessage, ChatSession, KnowledgeDocument, QwenMessage, SessionListItem, TaskPhase, ToolInvocation } from '@/types/chat';
+
+const MAX_STREAMS = 3;
+interface StreamTask {
+  session: ChatSession;
+  question: ChatMessage;
+  answer: ChatMessage;
+  controller: AbortController;
+  ragEnabled: boolean;
+  phase: TaskPhase;
+  approval?: ApprovalRequest & { deadline: number };
+}
 
 const SESSION_STORAGE_KEY = 'yuan-agent-chat-sessions-v2';
 const ACTIVE_SESSION_KEY = 'yuan-agent-active-session-id-v2';
@@ -46,14 +57,22 @@ function createSession(title = '新对话'): ChatSession {
   };
 }
 
-function toConversationMessages(messages: ChatMessage[]): QwenMessage[] {
-  return messages
-    .filter((message) => message.role === 'user' || message.role === 'assistant')
-    .slice(-12)
-    .map((message) => ({
-      role: message.role as 'user' | 'assistant',
-      content: message.content
-    }));
+function toConversationMessages(session: ChatSession, question: ChatMessage): QwenMessage[] {
+  const { messages, summary } = session;
+  const cursor = summary ? messages.findIndex(m => m.id === summary.endId) : -1;
+  if (cursor < 0) session.summary = undefined;
+  const history: QwenMessage[] = [];
+  // Skip the greeting, failed turns and the current draft. Never send tool cards or citations.
+  for (let i = cursor + 1; i < messages.length - 2; i++) {
+    const user = messages[i];
+    const answer = messages[i + 1];
+    if (user.role !== 'user' || answer.role !== 'assistant' || answer.status !== 'done') continue;
+    history.push(
+      { role: 'user', content: user.content },
+      { role: 'assistant', content: answer.content, id: answer.id }
+    );
+  }
+  return [...history, { role: 'user', content: question.content }];
 }
 
 function mergeTool(tools: ToolInvocation[], nextTool: ToolInvocation) {
@@ -83,6 +102,14 @@ function serializeSessions(sessions: ChatSession[]) {
   localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessions));
 }
 
+function markInterrupted(message: ChatMessage) {
+  if (message.status === 'streaming' || message.status === 'queued') message.status = 'interrupted';
+  for (const tool of message.tools ?? []) {
+    if (tool.status === 'running' || tool.status === 'pending') tool.status = 'interrupted';
+  }
+  if (!message.content.trim()) message.content = '本次输出已中断。';
+}
+
 function deserializeSessions() {
   if (typeof window === 'undefined') {
     return { sessions: [createSession()], activeSessionId: '' };
@@ -109,6 +136,9 @@ function deserializeSessions() {
         ? session.messages
         : [createInitialAssistantMessage('你好，我是你的 Popo 私人小助手。')];
 
+      for (const message of messages) {
+        if (message.status === 'streaming' || message.status === 'queued') markInterrupted(message);
+      }
       return {
         ...session,
         title,
@@ -128,36 +158,33 @@ function deserializeSessions() {
   }
 }
 
-const initialState = deserializeSessions();
-
 export const useChatStore = defineStore('chat', () => {
+  const initialState = deserializeSessions();
   const sessions = ref<ChatSession[]>(initialState.sessions);
   const activeConversationId = ref(initialState.activeSessionId || initialState.sessions[0].id);
-  const input = ref('');
-  const isResponding = ref(false);
+  // Live requests, approval handles and drafts stay out of persisted session history.
+  const drafts = shallowReactive(new Map<string, string>());
+  const input = computed({
+    get: () => drafts.get(activeConversationId.value) ?? '',
+    set: (text: string) => {
+      if (text) drafts.set(activeConversationId.value, text);
+      else drafts.delete(activeConversationId.value);
+    }
+  });
+  const tasks = shallowReactive(new Map<string, StreamTask>());
+  const activeTask = computed(() => tasks.get(activeConversationId.value));
+  const isResponding = computed(() => !!activeTask.value);
+  const isSummarizing = computed(() => activeTask.value?.phase === 'summarizing');
+  const approval = computed(() => activeTask.value?.approval);
+  const runningCount = computed(() => [...tasks.values()].filter(t => t.phase !== 'queued').length);
+  const queue = computed(() => [...tasks.values()].filter(t => t.phase === 'queued'));
   const documents = ref<KnowledgeDocument[]>([]);
   const ragEnabled = ref(true);
   const errorMessage = ref('');
   const noticeMessage = ref('');
   const sidebarOpen = ref(typeof window !== 'undefined' && window.innerWidth > 1080);
-  const abortController = ref<AbortController | null>(null);
 
-  /**
- * 当前等待执行的持久化定时器。
- *
- * null：当前没有等待执行的保存任务
- * 非null：已经安排了一次延迟保存
- */
-  let persistenceTimer:
-    ReturnType<typeof setTimeout> | null = null;
-
-  /**
-   * 内存里的会话是否存在尚未保存的变化。
-   *
-   * true：有变化，需要保存
-   * false：当前数据已经保存
-   */
-  let hasPendingPersistence = false;
+  let persistenceTimer: ReturnType<typeof setTimeout> | null = null;
 
   const activeSession = computed(() => {
     return sessions.value.find((session) => session.id === activeConversationId.value) || sessions.value[0];
@@ -165,137 +192,59 @@ export const useChatStore = defineStore('chat', () => {
   const messages = computed(() => activeSession.value.messages);
   const messageCount = computed(() => activeSession.value.messages.length);
   const documentCount = computed(() => documents.value.length);
-  const sessionList = computed(() =>
-    [...sessions.value].sort((a, b) => b.updatedAt - a.updatedAt)
-  );
+  const sessionList = computed<SessionListItem[]>(() => {
+    const positions = new Map(queue.value.map((task, i) => [task.session.id, i + 1]));
+    return sessions.value.map<SessionListItem>(session => {
+      const last = session.messages[session.messages.length - 1];
+      return {
+        id: session.id, title: session.title, updatedAt: session.updatedAt,
+        messageCount: session.messages.length, phase: tasks.get(session.id)?.phase,
+        queuePosition: positions.get(session.id),
+        unread: session.hasUnread ? (last.status === 'error' || last.status === 'interrupted' ? last.status : 'done') : undefined
+      };
+    }).sort((a, b) => b.updatedAt - a.updatedAt);
+  });
+  const hasAttention = computed(() => sessionList.value.some(
+    item => item.id !== activeConversationId.value && (item.unread || item.phase === 'waiting_approval')
+  ));
 
-  type PersistenceMode =
-    | 'immediate'
-    | 'scheduled';
-
-  /**
-   * 真正执行JSON.stringify和localStorage写入。
-   *
-   * 所有保存方式最终都会走到这里。
-   */
-  function writeSessionsToStorage() {
-    serializeSessions(sessions.value);
-
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(
-        ACTIVE_SESSION_KEY,
-        activeConversationId.value
-      );
-    }
-  }
-
-  /**
-   * 清除还没有执行的延迟保存任务。
-   */
+  // All sessions share a single write timer, even when multiple streams emit tokens.
   function clearPersistenceTimer() {
-    if (persistenceTimer === null) {
-      return;
-    }
-
-    clearTimeout(persistenceTimer);
+    if (persistenceTimer !== null) clearTimeout(persistenceTimer);
     persistenceTimer = null;
   }
 
-  /**
-   * 立即保存。
-   *
-   * 创建、删除、切换会话等操作继续使用它，
-   * 保持原有行为不变。
-   */
   function persistSessions() {
-    // 如果之前安排过延迟保存，就取消它，
-    // 避免立即保存后又重复保存一次
     clearPersistenceTimer();
-
-    hasPendingPersistence = false;
-
-    writeSessionsToStorage();
-  }
-
-  /**
-   * 安排一次合并保存。
-   *
-   * 第一个Token到达时启动200ms定时器；
-   * 后续Token只更新数据，不再创建新定时器。
-   */
-  function schedulePersistSessions() {
-    // 只要消息发生变化，就标记为尚未保存
-    hasPendingPersistence = true;
-
-    // 已经存在定时器时，不重复创建
-    if (persistenceTimer !== null) {
-      return;
-    }
-
-    persistenceTimer = setTimeout(() => {
-      // 定时器已经开始执行
-      persistenceTimer = null;
-
-      // 可能已经被其他立即保存处理过
-      if (!hasPendingPersistence) {
-        return;
-      }
-
-      hasPendingPersistence = false;
-
-      writeSessionsToStorage();
-    }, PERSIST_INTERVAL_MS);
-  }
-
-  /**
-   * 强制保存尚未落盘的最终状态。
-   *
-   * 回答完成、停止生成或发生异常时使用。
-   */
-  function flushPendingSessions() {
-    clearPersistenceTimer();
-
-    // 没有新变化时不重复写入
-    if (!hasPendingPersistence) {
-      return;
-    }
-
-    hasPendingPersistence = false;
-
-    writeSessionsToStorage();
-  }
-
-  /**
-   * 更新当前会话的时间和标题，
-   * 再根据场景选择立即保存或合并保存。
-   */
-  function touchActiveSession(
-    mode: PersistenceMode = 'immediate'
-  ) {
-    activeSession.value.updatedAt = Date.now();
-
-    activeSession.value.title =
-      buildSessionTitle(
-        activeSession.value.messages
-      );
-
-    if (mode === 'scheduled') {
-      schedulePersistSessions();
-      return;
-    }
-
-    // 立即保存前先标记发生过变化，
-    // 然后由flush统一完成最终写入
-    hasPendingPersistence = true;
-    flushPendingSessions();
-  }
-
-  async function refreshDocuments() {
+    if (typeof window === 'undefined') return;
     try {
-      documents.value = await fetchKnowledgeDocuments();
-      errorMessage.value = '';
+      serializeSessions(sessions.value);
+      localStorage.setItem(ACTIVE_SESSION_KEY, activeConversationId.value);
+    } catch {
+      noticeMessage.value = '本地存储不可用，请在关闭页面前保存重要内容。';
+    }
+  }
+
+  function schedulePersistSessions() {
+    if (persistenceTimer === null) persistenceTimer = setTimeout(persistSessions, PERSIST_INTERVAL_MS);
+  }
+
+  // Save received text on navigation. Live streams are never resumed from storage.
+  function saveOnPageHide() {
+    if (persistenceTimer !== null) persistSessions();
+  }
+  if (typeof window !== 'undefined') window.addEventListener('pagehide', saveOnPageHide);
+
+  let documentRevision = 0;
+  async function refreshDocuments(origin = activeConversationId.value) {
+    const revision = ++documentRevision;
+    try {
+      const result = await fetchKnowledgeDocuments();
+      if (revision === documentRevision) documents.value = result;
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : '加载知识库失败';
+      if (revision === documentRevision && origin === activeConversationId.value) {
+        errorMessage.value = error instanceof Error ? error.message : '加载知识库失败';
+      }
     }
   }
 
@@ -341,12 +290,10 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function switchSession(sessionId: string) {
-    if (sessionId === activeConversationId.value || isResponding.value) {
-      return;
-    }
-
+    const target = sessions.value.find(session => session.id === sessionId);
+    if (!target) return;
     activeConversationId.value = sessionId;
-    input.value = '';
+    target.hasUnread = false;
     errorMessage.value = '';
     noticeMessage.value = '';
     persistSessions();
@@ -354,33 +301,18 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function createNewSession() {
-    if (isResponding.value) {
-      return;
-    }
-
     const session = createSession();
-    sessions.value = [session, ...sessions.value.filter((item) => item.id !== session.id)];
-    activeConversationId.value = session.id;
-    input.value = '';
-    errorMessage.value = '';
-    noticeMessage.value = '已创建新的对话。';
-    persistSessions();
-    closeSidebar();
+    sessions.value.unshift(session);
+    switchSession(session.id);
   }
 
   function deleteSession(sessionId: string) {
-    if (isResponding.value || sessions.value.length === 1) {
-      return;
-    }
-
-    const nextSessions = sessions.value.filter((session) => session.id !== sessionId);
-    if (!nextSessions.length) {
-      return;
-    }
-
-    sessions.value = nextSessions;
+    if (tasks.has(sessionId) || sessions.value.length === 1) return;
+    drafts.delete(sessionId);
+    sessions.value = sessions.value.filter(session => session.id !== sessionId);
     if (activeConversationId.value === sessionId) {
-      activeConversationId.value = nextSessions[0].id;
+      activeConversationId.value = sessions.value[0].id;
+      activeSession.value.hasUnread = false;
     }
     noticeMessage.value = '会话已删除。';
     errorMessage.value = '';
@@ -395,6 +327,8 @@ export const useChatStore = defineStore('chat', () => {
     activeSession.value.messages = [createInitialAssistantMessage('新的会话已开始。你可以继续提问，或者上传文件后让我使用向量知识库来辅助回答。')];
     activeSession.value.updatedAt = Date.now();
     activeSession.value.title = '新对话';
+    activeSession.value.summary = undefined;
+    activeSession.value.context = undefined;
     input.value = '';
     errorMessage.value = '';
     noticeMessage.value = '当前会话已清空。';
@@ -420,147 +354,147 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  function stopStreaming() {
-    abortController.value?.abort();
-    abortController.value = null;
-    isResponding.value = false;
-
-    const assistantMessage = [...activeSession.value.messages].reverse().find((message) => message.role === 'assistant' && message.status === 'streaming');
-    if (assistantMessage) {
-      assistantMessage.status = assistantMessage.content.trim() ? 'done' : 'error';
-      if (!assistantMessage.content.trim()) {
-        assistantMessage.content = '已停止本次输出。';
-      }
+  // Map iteration preserves submission order even when the sidebar is sorted differently.
+  function drainQueue() {
+    while (runningCount.value < MAX_STREAMS && queue.value.length) {
+      const task = queue.value[0];
+      task.phase = 'connecting';
+      task.answer.status = 'streaming';
+      void runTask(task);
     }
-
-    noticeMessage.value = '已停止生成。';
-    touchActiveSession();
   }
 
-  async function sendMessage(raw?: string) {
-    const content = (raw ?? input.value).trim();
-    if (!content || isResponding.value) {
-      return;
+  function stopStreaming(sessionId = activeConversationId.value) {
+    const task = tasks.get(sessionId);
+    if (!task) return;
+    const queued = task.phase === 'queued';
+    tasks.delete(sessionId);
+    task.controller.abort();
+    markInterrupted(task.answer);
+    if (queued) task.answer.content = '已取消排队，未发送请求。';
+    if (activeConversationId.value === sessionId) {
+      noticeMessage.value = queued ? '已取消排队。' : '已停止生成。';
     }
+    drainQueue();
+    persistSessions();
+  }
+
+  function sendMessage(raw?: string) {
+    const content = (raw ?? input.value).trim();
+    const session = activeSession.value;
+    if (!content || tasks.has(session.id)) return;
 
     errorMessage.value = '';
     noticeMessage.value = '';
-
-    const userMessage = createMessage('user', content);
-    activeSession.value.messages.push(userMessage);
     input.value = '';
-    isResponding.value = true;
-    touchActiveSession();
+    const question = createMessage('user', content);
+    session.messages.push(question, {
+      ...createMessage('assistant', ''), status: 'queued', citations: [], tools: []
+    });
+    session.hasUnread = false;
+    session.title = buildSessionTitle(session.messages);
+    // Keep the sidebar stable while several streams emit tokens concurrently.
+    session.updatedAt = Date.now();
+    tasks.set(session.id, shallowReactive<StreamTask>({
+      session, question, answer: session.messages[session.messages.length - 1],
+      controller: new AbortController(), ragEnabled: ragEnabled.value, phase: 'queued'
+    }));
+    drainQueue();
+    persistSessions();
+  }
 
-    const assistantMessageDraft: ChatMessage = {
-      id: uid('assistant'),
-      role: 'assistant',
-      content: '',
-      createdAt: Date.now(),
-      status: 'streaming',
-      citations: [],
-      tools: []
-    };
-
-    activeSession.value.messages.push(assistantMessageDraft);
-    const assistantMessage = activeSession.value.messages[activeSession.value.messages.length - 1] as ChatMessage;
-    touchActiveSession();
-
-    const controller = new AbortController();
-    abortController.value = controller;
+  async function runTask(task: StreamTask) {
+    const { session, question, answer, controller } = task;
+    const turn = session.messages.filter(message => message.role === 'user').length;
+    // The task object identifies this request, including stop-and-resend in one session.
+    const isCurrent = () => tasks.get(session.id) === task && !controller.signal.aborted;
+    const visible = () => activeConversationId.value === session.id;
+    function fail(message: string) {
+      markInterrupted(answer);
+      answer.status = 'error';
+      answer.content = message;
+      if (visible()) errorMessage.value = message;
+    }
 
     try {
       await streamAgentChat(
-        [
-          ...(ragEnabled.value
-            ? []
-            : [
-              {
-                role: 'user' as const,
-                content: '请注意：本轮对话用户关闭了 RAG，如果不是必须，不要调用 retrieve_knowledge。'
-              }
-            ]),
-          ...toConversationMessages(activeSession.value.messages.slice(0, -1))
-        ],
-        (event) => {
-          if (controller.signal.aborted) return;
+        toConversationMessages(session, question), session.summary, task.ragEnabled,
+        event => {
+          if (!isCurrent() || answer.status !== 'streaming') return;
+          if (event.type === 'approval' && event.approval) {
+            task.approval = { ...event.approval, deadline: Date.now() + event.approval.timeoutMs };
+            task.phase = 'waiting_approval';
+            if (visible()) closeSidebar();
+            return;
+          }
+          if (event.type === 'summarizing') {
+            task.phase = 'summarizing';
+            return;
+          }
+          if (event.type === 'summary' && event.summary) session.summary = event.summary;
+          if (event.type === 'context' && event.context) {
+            task.phase = 'connecting';
+            session.context = { ...event.context, turn };
+          }
           if (event.type === 'token' && event.token) {
-            // 每个Token仍然立即更新内存，
-            // 因此页面上的文字依然逐步显示
-            assistantMessage.content += event.token;
-
-            // 只把localStorage保存改为200ms合并执行
-            touchActiveSession('scheduled');
+            task.phase = 'streaming';
+            answer.content += event.token;
           }
-
           if (event.type === 'tool' && event.tool) {
-            mergeTool(assistantMessage.tools ?? (assistantMessage.tools = []), event.tool);
-            touchActiveSession('scheduled');
+            if (task.approval?.callId === event.tool.id) task.approval = undefined;
+            task.phase = event.tool.status === 'running' ? 'tool_running' : 'connecting';
+            if (event.tool.status === 'success' && ['delete_knowledge_document', 'clear_knowledge_documents', 'ingest_knowledge_documents'].includes(event.tool.name)) {
+              void refreshDocuments(session.id);
+            }
+            mergeTool(answer.tools ?? (answer.tools = []), event.tool);
           }
-
-          if (event.type === 'citations' && event.citations) {
-            assistantMessage.citations = event.citations;
-            touchActiveSession('scheduled');
-          }
-
+          if (event.type === 'citations' && event.citations) answer.citations = event.citations;
           if (event.type === 'error') {
-            assistantMessage.status = 'error';
-            assistantMessage.content = event.details ? `${event.message || '请求失败'}\n${event.details}` : event.message || '请求失败';
-            errorMessage.value = assistantMessage.content;
-            touchActiveSession();
+            const message = event.message || '请求失败';
+            fail(event.details ? message + '\n' + event.details : message);
           }
-
           if (event.type === 'done') {
-            if (event.citations?.length) {
-              assistantMessage.citations = event.citations;
-            }
-            if (event.tools?.length) {
-              assistantMessage.tools = event.tools;
-            }
-            if (assistantMessage.status !== 'error') {
-              assistantMessage.status = 'done';
-            }
-            touchActiveSession();
+            if (event.citations?.length) answer.citations = event.citations;
+            if (event.tools?.length) answer.tools = event.tools;
+            answer.status = 'done';
           }
+          schedulePersistSessions();
         },
         controller.signal
       );
-
-      if (
-        !controller.signal.aborted &&
-        assistantMessage.status === 'streaming'
-      ) {
-        assistantMessage.status = 'done';
-        touchActiveSession();
+      if (isCurrent() && answer.status === 'streaming') {
+        markInterrupted(answer);
+        if (visible()) errorMessage.value = '连接提前结束，未将本轮加入后续上下文。';
       }
     } catch (error) {
-      if (controller.signal.aborted) {
-        return;
-      }
-
-      assistantMessage.status = 'error';
-      assistantMessage.content = error instanceof Error ? error.message : '请求失败，请稍后重试。';
-      errorMessage.value = assistantMessage.content;
-      // 异常属于最终状态，立即保存错误信息
-      touchActiveSession();
+      if (isCurrent()) fail(error instanceof Error ? error.message : '请求失败，请稍后重试。');
     } finally {
-      if (abortController.value === controller) {
-        abortController.value = null;
-        isResponding.value = false;
+      if (isCurrent()) {
+        tasks.delete(session.id);
+        session.hasUnread = !visible();
+        drainQueue();
+        persistSessions();
       }
-
-      /**
-       * finally不再修改会话时间并强制重复保存，
-       * 只负责补交可能尚未执行的合并保存。
-       *
-       * 如果done或error已经保存过，
-       * dirty为false，这里不会再次写localStorage。
-       */
-      flushPendingSessions();
     }
   }
 
+  onScopeDispose(() => {
+    if (typeof window !== 'undefined') window.removeEventListener('pagehide', saveOnPageHide);
+    clearPersistenceTimer();
+    for (const task of tasks.values()) task.controller.abort();
+    tasks.clear();
+  });
+
   return {
+    runningCount,
+    maxStreams: MAX_STREAMS,
+    hasAttention,
+    queuedCount: computed(() => queue.value.length),
+    isQueued: computed(() => activeTask.value?.phase === 'queued'),
+    approval,
+    context: computed(() => activeSession.value.context),
+    summary: computed(() => activeSession.value.summary),
+    isSummarizing,
     activeConversationId,
     activeSession,
     appendInput,

@@ -26,7 +26,7 @@
         <span v-if="voiceError"> · {{ voiceError }}</span>
       </p>
       <button class="send-action" :disabled="disabled || !modelValue.trim()" @click="$emit('submit')">
-        {{ disabled ? '思考中…' : '发送' }}
+        {{ queued ? '排队中…' : disabled ? '思考中…' : '发送' }}
       </button>
     </div>
   </section>
@@ -39,6 +39,7 @@ import type { VoiceStatus } from '@/composables/useSpeechRecognition';
 const props = defineProps<{
   modelValue: string;
   disabled: boolean;
+  queued: boolean;
   ragEnabled: boolean;
   documentCount: number;
   voiceSupported: boolean;

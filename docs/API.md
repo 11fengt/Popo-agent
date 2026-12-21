@@ -117,13 +117,12 @@ Content-Type：`application/json`。
 ```json
 {
   "messages": [
-    { "role": "system", "content": "请结合知识库回答并说明来源。" },
     { "role": "user", "content": "知识库重启后还在吗？" }
   ]
 }
 ```
 
-前端一般提交最近 12 条用户/助手消息并添加当前提示词。后端另加 Agent 系统提示。当前接口没有完整的请求消息 Schema 校验。
+前端提交摘要之后的完整问答和当前用户问题，历史回答带有消息 ID。请求还可包含 `summary`（含 `text`、`endId` 和 `turns`）以及 `ragEnabled`。服务端添加系统提示，在每轮调用模型前按预算筛选历史对话。
 
 响应类型为 `text/event-stream; charset=utf-8`，每条事件以空行结束：
 
@@ -146,7 +145,12 @@ data: {"citations":[],"tools":[]}
 | 事件 | 字段 | 含义 |
 | --- | --- | --- |
 | `token` | `token` | 立即追加文本 |
-| `tool` | `id`、`name`、`args`、`status`、可选 `result` | 执行前 running，结束后 success/error |
+| `tool` | `id`、`name`、`args`、`status`、可选 `result` | running、success、error、rejected 或 expired |
+| `approval` | `id`、`callId`、`action`、`documents`、`timeoutMs` | 待确认的写入 |
+| `heartbeat` | 空对象 | 等待审批时保持连接 |
+| `summarizing` | 空对象 | 开始压缩对话 |
+| `summary` | `summary` | 新的会话摘要和历史位置 |
+| `context` | `context` | 本次输入用量估算和保留的问答 ID |
 | `citations` | `citations` | 某次工具返回的来源 |
 | `done` | `citations`、`tools` | 当前回答的来源与工具汇总 |
 | `error` | `code`、`message`、`details` | 当前流运行失败 |
@@ -176,6 +180,12 @@ data: {"citations":[],"tools":[]}
 
 这是示例结构。未被某路召回时，对应排名与分数为 null；`score` 是 RRF 分数，不是置信概率。页码来自 PDF，章节来自 Markdown / DOCX，纯文本与 DOCX 不提供页码定位。
 
+## 7. 确认 Agent 写入
+
+### `POST /api/chat/approvals`
+
+发送 JSON `{"id":"审批事件中的 id","decision":"approve"}`，拒绝时使用 `reject`。成功提交返回 HTTP 204，工具结果通过原 SSE 连接返回。无效参数返回 400，重复或过期的请求返回 409。待审批请求在 120 秒后或断开连接时失效。
+
 ## MCP 工具
 
 MCP Server 通过 stdio 与 Express 通信，没有另外暴露 HTTP MCP 端口。
@@ -191,7 +201,7 @@ MCP Server 通过 stdio 与 Express 通信，没有另外暴露 HTTP MCP 端口�
 
 `blocks` 包含 `text`、可选 `type`、`heading`、`pageStart`、`pageEnd`。HTTP 文件解析后将结构块交给 MCP；其结果使用文本 content 与 structuredContent，业务错误带 `isError: true`。
 
-所有工具当前都会作为模型可用工具，包含知识库写操作。没有基于用户、角色或二次确认的工具权限层。
+模型发起导入、删除和清空时，服务端先请求人工审批。清空时服务端将核对过的文档 ID 传给 MCP。侧栏直接调用的知识库 HTTP 接口不走审批。当前个人工作台未实现多用户认证和权限隔离。
 
 ## 常见错误
 

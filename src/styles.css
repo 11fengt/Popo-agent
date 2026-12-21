@@ -117,8 +117,12 @@ button:disabled {
   padding: 16px 14px;
   background: var(--sidebar);
   border-right: 1px solid var(--panel-line);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
+
+.sidebar-shell > :not(.session-panel) { flex-shrink: 0; }
 
 .sidebar-branding,
 .topbar-left,
@@ -311,7 +315,7 @@ button:disabled {
 }
 
 .session-panel {
-  min-height: 0;
+  min-height: clamp(206px, 37vh, 330px);
   flex: 1 1 auto;
   padding: 8px 4px 0;
 }
@@ -440,6 +444,7 @@ button:disabled {
 }
 
 .conversation-shell {
+  position: relative;
   min-height: 0;
   overflow: hidden;
 }
@@ -746,7 +751,7 @@ button:disabled {
 
 .knowledge-list {
   min-height: 0;
-  max-height: min(320px, 32vh);
+  max-height: min(200px, 23vh);
   overflow: auto;
   overscroll-behavior: contain;
   padding-right: 4px;

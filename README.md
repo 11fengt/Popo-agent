@@ -51,10 +51,12 @@ Popo-agent 是一个面向个人文档问答的全栈 AI Agent 项目。用户�
 | 混合检索 | Qwen Embedding 向量召回 + BM25 关键词召回 + RRF 排名融合 |
 | Agent 编排 | MCP stdio 工具协议，模型选择工具，结果回填后继续生成 |
 | 流式交互 | SSE 文本、工具状态、引用、完成与错误事件，支持中断 |
-| 会话管理 | 新建、切换、删除会话，localStorage 保存聊天历史 |
+| 会话管理 | 最多 3 个会话并发，支持排队、单独停止、后台未读提醒和本地历史记录 |
+| 上下文 | 动态保留近期问答，增量整理早期对话，展示输入预算和摘要 |
+| 人工审批 | Agent 导入、删除或清空文档前等待用户确认，支持拒绝和超时 |
 | 内容展示 | Markdown 渲染、DOMPurify 清理、工具参数和来源片段展示 |
 | 前端性能 | 动态高度虚拟列表、聊天面板异步加载、200 ms 合并持久化写入 |
-| 验证能力 | 21 个单元测试、32 题检索评测集、列表与持久化性能对比页 |
+| 验证能力 | 39 项自动化测试、32 题检索评测集、列表与持久化性能对比页 |
 
 ## 相比最初版本的变化
 
@@ -141,6 +143,8 @@ macOS / Linux 使用 `cp .env.example .env.local`。编辑本机 `.env.local`：
 | `QWEN_MODEL` | `qwen-plus` | 支持工具调用的聊天模型 |
 | `QWEN_EMBEDDING_MODEL` | `text-embedding-v3` | 文档与问题向量化模型 |
 | `SERVER_PORT` | `8787` | Express 端口 |
+| `CONTEXT_RECENT_TOKENS` | `4096` | 近期完整问答的估算预算，最小 128 |
+| `CONTEXT_INPUT_TOKENS` | `16384` | 单次输入估算上限，最小 4096，需给输出预留空间 |
 | `CHROMA_HOST` | `127.0.0.1` | Chroma 主机 |
 | `CHROMA_PORT` | `8000` | Chroma 端口 |
 | `CHROMA_SSL` | `false` | 是否使用 TLS |
@@ -257,6 +261,34 @@ sequenceDiagram
 
 上游解析器处理 UTF-8 跨包、CRLF、usage-only 事件、交错工具参数、异常 JSON 与截断输出。用户中断或连接关闭时，AbortSignal 传递到模型请求和 MCP 客户端并阻止后续事件；已经完成的远端计算和工具副作用不会回滚。
 
+### 多会话并发
+
+单个页面最多同时运行 3 个会话，每个会话同时只生成一个回答。超过上限时按发送顺序排队，有空位后自动开始。等待工具审批时仍占用一个连接，切换会话不会重置倒计时。
+
+- 生成期间可以新建或切换会话。输入草稿、上下文、工具状态和审批卡按会话隔离。后台完成或出错会在侧栏标注未读，打开该会话后清除标记。
+- 顶栏只停止当前任务，侧栏可以停止指定任务或取消尚未发出的请求。删除运行中的会话前需要先停止任务。
+- 关闭或刷新页面后不会重连，也不会重发队列中的请求。已保存的文本会保留，未完成的消息会标记为中断。
+- 运行 `npm run test:concurrency` 可用模拟 SSE 离线验证并发调度与会话隔离。
+
+### 会话上下文
+
+点击顶栏的「上下文」查看最近一次回答请求的估算输入用量、实际带入的问答和历史摘要。每次工具调用后都会重新计算用量。面板只展示最近一次模型输入，不累计多次调用，也不代表服务商计费数据。
+
+- 默认按完整问答保留最近约 4096 Token，跳过欢迎语、错误和中断的回答。原始消息仍可在聊天区查看。
+- 超出预算时，每次提问最多额外调用一次当前模型，将旧摘要与新增的早期问答合并。这会增加等待时间和模型费用。摘要超时或失败时保留旧版本，优先发送近期完整问答，并在面板提示缺失轮数。
+- 摘要和已处理的消息 ID 保存在当前浏览器的会话记录中。新会话不会读取其他会话的摘要，删除或清空会话时一并移除。
+
+演示时可以在 `.env.local` 临时设置 `CONTEXT_RECENT_TOKENS=256` 并重启后端。先说明一个项目约束，再进行几轮问答，使已完成的问答超过预算。继续提问后打开面板，检查历史摘要和近期问答。刷新后查看摘要是否保留，再新建会话检查隔离效果。运行 `npm run test:context` 可离线验证预算与摘要逻辑。
+
+### Agent 人工审批
+
+检索、列文档、查时间可以直接执行。Agent 发起导入、删除或清空时，服务端会暂停工具调用，通过 SSE 在输入区展示待确认的文档。核对内容后可选择拒绝或确认，默认 120 秒后失效。使用「停止输出」或断开连接会取消尚未决定的请求。已经执行的操作无法撤销。
+
+- POST `/api/chat/approvals` 只接收一次性审批 ID 和决定，工具参数由服务端保留。拒绝或超时后，本轮后续写入也会被阻止。
+- 清空操作只针对审批卡列出的文档 ID。执行前如发现清单改变，会停止操作。审批记录保存在单个服务进程内，刷新后不能继续审批。
+- 仅用于个人工作台的 Agent 调用路径。侧栏直接上传、移除和清空仍使用原有接口。公网多用户部署还需增加身份认证、文档权限校验与审批归属校验。
+- 本地体验可要求 Agent 将一段文字导入新的测试文件，在卡片上选择「拒绝」，然后查看工具状态。运行 `npm run test:approval` 可离线验证。
+
 ## HTTP API 与 MCP 工具
 
 开发 Base URL 为 `http://127.0.0.1:8787`，当前没有账号认证。
@@ -269,6 +301,7 @@ sequenceDiagram
 | DELETE | `/api/knowledge/:id` | 删除指定文档和切片 |
 | DELETE | `/api/knowledge` | 清空当前集合的知识数据 |
 | POST | `/api/chat/stream` | 接收 `messages`，返回 SSE |
+| POST | `/api/chat/approvals` | 提交一次性审批 ID 和确认或拒绝决定 |
 
 聊天请求示例：
 
@@ -279,7 +312,9 @@ sequenceDiagram
 | SSE 事件 | 数据 | 说明 |
 | --- | --- | --- |
 | `token` | `{ token }` | 追加文本 |
-| `tool` | `{ id, name, args, status, result? }` | running / success / error |
+| `tool` | `{ id, name, args, status, result? }` | running / success / error / rejected / expired |
+| `approval` | `{ id, callId, action, documents, timeoutMs }` | 暂停并等待用户确认 |
+| `summarizing` / `summary` / `context` | 进度、摘要、用量 | 更新上下文面板 |
 | `citations` | `{ citations }` | 本次工具来源片段 |
 | `done` | `{ citations, tools }` | 完成汇总 |
 | `error` | `{ code, message, details }` | 流式运行错误 |
@@ -323,7 +358,7 @@ npm run eval:recall -- --dataset=eval/rag-recall-cases.json --output=eval/recall
 
 ## 前端性能实践
 
-**动态高度虚拟列表**：使用 `DynamicScroller` / `DynamicScrollerItem`，将 Markdown、引用与工具结果变化作为高度更新依赖，减少长列表 DOM 数量。
+历史消息使用动态高度虚拟列表。最新回答单独放在列表尾部，由 `ResizeObserver` 监听高度变化。用户向上阅读时暂停自动跟随，滚回底部或点击「回到最新」即可恢复。
 
 **异步加载**：通过 `defineAsyncComponent` 延迟加载聊天面板，配合加载与失败提示。
 
@@ -345,6 +380,9 @@ npm test
 npm run test:stream
 npm run test:retrieval
 npm run test:documents
+npm run test:context
+npm run test:approval
+npm run test:concurrency
 
 # 类型检查 + 应用构建
 npm run build

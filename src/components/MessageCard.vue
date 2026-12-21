@@ -7,7 +7,9 @@
       <div class="message-meta">
         <strong>{{ roleLabel }}</strong>
         <span>{{ timeLabel }}</span>
-        <span v-if="message.status === 'streaming'" class="streaming-indicator">流式输出中</span>
+        <span v-if="message.status === 'streaming'" class="streaming-indicator">{{ waiting ? '等待确认' : '流式输出中' }}</span>
+        <span v-else-if="message.status === 'queued'" class="streaming-indicator">排队中</span>
+        <span v-else-if="message.status === 'interrupted'">已中断</span>
       </div>
 
       <div class="message-content" v-html="html"></div>
@@ -19,7 +21,7 @@
         </div>
         <article v-for="tool in tools" :key="tool.id" class="tool-card">
           <div class="tool-topline">
-            <strong>{{ tool.name === 'retrieve_knowledge' ? '知识库检索' : tool.name }}</strong>
+            <strong>{{ toolNames[tool.name] ?? tool.name }}</strong>
             <span :class="['tool-status', `tool-${tool.status}`]">{{ statusLabels[tool.status] }}</span>
           </div>
           <dl v-if="tool.name === 'retrieve_knowledge'" class="retrieval-summary">
@@ -83,6 +85,7 @@ import { renderMarkdown } from '@/services/markdown';
 
 const props = defineProps<{
   message: ChatMessage;
+  waiting?: boolean;
 }>();
 const emit = defineEmits<{ 'toggle-detail': [] }>();
 
@@ -102,7 +105,15 @@ function toggleDetail(key: string) {
   else keys.add(key);
 }
 
+const toolNames: Record<string, string> = {
+  retrieve_knowledge: '知识库检索', list_knowledge_documents: '查看文档列表',
+  delete_knowledge_document: '删除文档', clear_knowledge_documents: '清空知识库',
+  ingest_knowledge_documents: '导入文档', get_current_time: '获取当前时间'
+};
 const statusLabels: Record<ToolStatus, string> = {
+  rejected: '已拒绝',
+  expired: '确认超时',
+  interrupted: '已中断',
   pending: '等待中',
   running: '执行中',
   success: '执行成功',
@@ -146,7 +157,11 @@ const citations = computed(() => (props.message.citations ?? []).map(citation =>
   return { ...citation, key: 'citation:' + citation.id, snippet, preview };
 }));
 
-const html = computed(() => renderMarkdown(props.message.content || (props.message.status === 'streaming' ? '正在思考中…' : '')));
+const html = computed(() => {
+  if (props.message.status === 'queued') return '正在等待空闲名额，轮到本会话后会自动开始。';
+  if (props.waiting && !props.message.content) return '请在下方核对文档并确认操作。';
+  return renderMarkdown(props.message.content || (props.message.status === 'streaming' ? '正在思考中…' : ''));
+});
 const roleLabel = computed(() => (props.message.role === 'assistant' ? 'Popo-agent知识库工作台' : '你'));
 const avatarSrc = computed(() => (props.message.role === 'assistant' ? '/aipicture.png' : '/logo.png'));
 const avatarAlt = computed(() => (props.message.role === 'assistant' ? 'AI 头像' : '用户头像'));
@@ -157,3 +172,7 @@ const timeLabel = computed(() =>
   }).format(props.message.createdAt)
 );
 </script>
+
+<style scoped>
+.tool-rejected, .tool-expired, .tool-interrupted { color: var(--warning); }
+</style>

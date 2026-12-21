@@ -24,15 +24,18 @@
         </div>
 
         <nav class="sidebar-nav">
-          <button class="nav-entry nav-entry-primary" :disabled="store.isResponding" @click="store.startFreshConversation">
+          <button class="nav-entry nav-entry-primary" @click="store.startFreshConversation">
             发起新对话
           </button>
         </nav>
 
         <SessionPanel
           :active-session-id="store.activeConversationId"
-          :disabled="store.isResponding"
+          :running-count="store.runningCount"
+          :max-streams="store.maxStreams"
+          :queued-count="store.queuedCount"
           :sessions="store.sessionList"
+          @stop-session="store.stopStreaming"
           @delete-session="store.deleteSession"
           @new-session="store.startFreshConversation"
           @switch-session="store.switchSession"
@@ -53,27 +56,31 @@
       <section class="main-shell">
         <TopBar
           :conversation-id="store.activeConversationId"
-          :disabled="store.isResponding"
+          :has-attention="store.hasAttention"
+          :queued="store.isQueued"
           :document-count="store.documentCount"
           :is-responding="store.isResponding"
           :message-count="store.messageCount"
           :rag-enabled="store.ragEnabled"
           @menu="store.toggleSidebar"
           @new-session="store.startFreshConversation"
-          @stop="store.stopStreaming"
+          @stop="store.stopStreaming()"
           @toggle-rag="store.toggleRag"
         />
 
         <section class="conversation-shell">
           <WelcomePanel v-if="store.messageCount <= 1" />
-          <AsyncChatPanel v-else :messages="store.messages" />
+          <AsyncChatPanel v-else :key="store.activeConversationId" :messages="store.messages" :awaiting-approval="!!store.approval" />
         </section>
 
         <div v-if="store.noticeMessage" class="notice-banner">{{ store.noticeMessage }}</div>
         <div v-if="store.errorMessage" class="error-banner">{{ store.errorMessage }}</div>
 
+        <ApprovalCard v-if="store.approval" :key="store.approval.id" :request="store.approval" />
         <ComposerPanel
+          v-else
           v-model="store.input"
+          :queued="store.isQueued"
           :disabled="store.isResponding"
           :document-count="store.documentCount"
           :rag-enabled="store.ragEnabled"
@@ -91,6 +98,7 @@
 <script setup lang="ts">
 import { defineAsyncComponent, h, onMounted } from 'vue';
 import ComposerPanel from '@/components/ComposerPanel.vue';
+import ApprovalCard from '@/components/ApprovalCard.vue';
 import KnowledgePanel from '@/components/KnowledgePanel.vue';
 import SessionPanel from '@/components/SessionPanel.vue';
 import TopBar from '@/components/TopBar.vue';

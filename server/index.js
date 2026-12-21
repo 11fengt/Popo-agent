@@ -8,6 +8,8 @@ import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { parseUploadedDocument } from './document-processing.js';
 import { runStreamingChat } from './chat-stream.js';
+import { createContext } from './context.js';
+import { createApprovalQueue, createToolReviewer } from './approvals.js';
 
 dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
 dotenv.config();
@@ -15,12 +17,15 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const app = express();
+const approvals = createApprovalQueue();
 const upload = multer({ storage: multer.memoryStorage() });
 
 app.use(cors());
 app.use(express.json({ limit: '4mb' }));
 
 const config = {
+  recentLimit: Math.max(128, Math.floor(Number(process.env.CONTEXT_RECENT_TOKENS) || 4096)),
+  inputLimit: Math.max(4096, Math.floor(Number(process.env.CONTEXT_INPUT_TOKENS) || 16384)),
   apiKey: process.env.QWEN_API_KEY,
   baseUrl: (process.env.QWEN_BASE_URL || 'https://dashscope.aliyuncs.com/compatible-mode/v1').replace(/\/$/, ''),
   model: process.env.QWEN_MODEL || 'qwen-plus',
@@ -187,7 +192,7 @@ function buildToolDefinitions(tools) {
     function: {
       name: tool.name,
       description: tool.description || '',
-      parameters: tool.inputSchema || {
+      parameters: tool.name === 'clear_knowledge_documents' ? { type: 'object', properties: {} } : tool.inputSchema || {
         type: 'object',
         properties: {}
       }
@@ -195,12 +200,12 @@ function buildToolDefinitions(tools) {
   }));
 }
 
-async function executeToolCallWithMcp(client, toolCall, signal) {
+async function executeToolCallWithMcp(client, toolCall, signal, approvedIds) {
   const name = toolCall.function?.name || 'unknown';
   const args = toolCall.function?.arguments ? JSON.parse(toolCall.function.arguments) : {};
   const result = await client.callTool({
     name,
-    arguments: args
+    arguments: approvedIds ? { approvedIds } : args
   }, undefined, { signal });
 
   const structured = normalizeStructuredContent(result);
@@ -373,6 +378,17 @@ app.delete('/api/knowledge', async (_, res) => {
   }
 });
 
+app.post('/api/chat/approvals', (req, res) => {
+  const { id, decision } = req.body ?? {};
+  if (typeof id !== 'string' || !['approve', 'reject'].includes(decision)) {
+    return res.status(400).json({ error: '无效的确认请求。' });
+  }
+  if (!approvals.decide(id, decision)) {
+    return res.status(409).json({ error: '请求已处理或已失效。' });
+  }
+  res.status(204).end();
+});
+
 app.post('/api/chat/stream', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -387,18 +403,36 @@ app.post('/api/chat/stream', async (req, res) => {
   try {
     const session = await createMcpSession();
     const availableTools = await session.client.listTools();
-    const incomingMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const emit = (event, data) => sendSse(res, event, data);
+    const context = createContext({
+      messages: Array.isArray(req.body?.messages) ? req.body.messages : [],
+      summary: req.body?.summary,
+      recentLimit: config.recentLimit,
+      inputLimit: config.inputLimit,
+      signal: controller.signal,
+      emit,
+      summarize: async (messages) => {
+        const result = await qwenFetch('/chat/completions', {
+          model: config.model, messages, temperature: 0, max_tokens: 768, stream: false
+        }, false, AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]));
+        const choice = result.choices?.[0];
+        if (choice?.finish_reason === 'stop') return choice.message?.content;
+      }
+    });
     const messages = [
       {
         role: 'system',
         content: [
           '你是一个中文 Agent 助手。',
           '你可以通过 MCP 工具检索知识库、查看文档列表、导入或删除文档、获取当前时间。',
-          '当用户的问题依赖知识库内容时，优先调用 retrieve_knowledge。',
+          '仅在用户明确要求时发起文档变更。删除单份文档前先查询列表获取准确 ID，清空请调用 clear_knowledge_documents。系统会在执行前向用户展示确认卡。仅根据工具返回结果报告执行情况，拒绝或超时后不要重试。',
+          req.body?.ragEnabled === false
+            ? '本轮用户关闭了 RAG，不要调用 retrieve_knowledge。'
+            : '当用户的问题依赖知识库内容时，优先调用 retrieve_knowledge。',
           '最终回答需要清晰、结构化、简洁。'
         ].join('\n')
       },
-      ...incomingMessages
+      context.question
     ];
 
     const toolDefinitions = buildToolDefinitions(availableTools.tools || []);
@@ -406,13 +440,24 @@ app.post('/api/chat/stream', async (req, res) => {
       messages,
       tools: toolDefinitions,
       signal: controller.signal,
-      requestCompletion: (body) => qwenFetch('/chat/completions', {
+      requestCompletion: async (body) => qwenFetch('/chat/completions', {
         model: config.model,
         temperature: 0.4,
-        ...body
+        ...await context.prepare(body)
       }, true, controller.signal),
-      executeTool: (call) => executeToolCallWithMcp(session.client, call, controller.signal),
-      onEvent: (event, data) => sendSse(res, event, data)
+      reviewTool: createToolReviewer({
+        queue: approvals, emit, signal: controller.signal,
+        listDocuments: async () => {
+          const result = await session.client.callTool({
+            name: 'list_knowledge_documents', arguments: {}
+          }, undefined, { signal: controller.signal });
+          const documents = normalizeStructuredContent(result)?.documents;
+          if (result.isError || !Array.isArray(documents)) throw new Error('无法核对知识库文档，已停止操作。');
+          return documents;
+        }
+      }),
+      executeTool: (call, ids) => executeToolCallWithMcp(session.client, call, controller.signal, ids),
+      onEvent: emit
     });
     res.end();
   } catch (error) {

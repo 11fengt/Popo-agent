@@ -1,4 +1,4 @@
-import type { ApiErrorPayload, BackendStreamEvent, QwenMessage, ServerDocumentResponse } from '@/types/chat';
+import type { ApiErrorPayload, BackendStreamEvent, QwenMessage, ServerDocumentResponse, SessionSummary } from '@/types/chat';
 
 function formatApiError(payload: Partial<ApiErrorPayload>, fallback: string) {
   const message = payload.error || fallback;
@@ -12,8 +12,20 @@ function parseSseChunk(chunk: string) {
   return { event, data };
 }
 
+export async function submitApproval(id: string, decision: 'approve' | 'reject') {
+  const response = await fetch('/api/chat/approvals', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, decision })
+  });
+  if (!response.ok) throw new Error(response.status === 409
+    ? '请求已处理或已失效，请查看工具状态。' : '提交失败，请重试。');
+}
+
 export async function streamAgentChat(
   messages: QwenMessage[],
+  summary: SessionSummary | undefined,
+  ragEnabled: boolean,
   onEvent: (event: BackendStreamEvent) => void,
   signal?: AbortSignal
 ) {
@@ -22,7 +34,7 @@ export async function streamAgentChat(
     headers: {
       'Content-Type': 'application/json'
     },
-    body: JSON.stringify({ messages }),
+    body: JSON.stringify({ messages, summary, ragEnabled }),
     signal
   });
 
@@ -51,6 +63,12 @@ export async function streamAgentChat(
     for (const segment of segments) {
       const { event, data } = parseSseChunk(segment);
       const payload = JSON.parse(data);
+
+      if (event === 'approval') onEvent({ type: 'approval', approval: payload });
+
+      if (event === 'summarizing' || event === 'summary' || event === 'context') {
+        onEvent({ type: event, summary: payload.summary, context: payload.context });
+      }
 
       if (event === 'token') {
         onEvent({ type: 'token', token: payload.token });

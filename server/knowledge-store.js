@@ -149,14 +149,11 @@ export function createKnowledgeStore({
     });
   }
 
-  async function clear() {
+  async function clear(documentIds) {
+    if (!documentIds.length) return;
     return runWithCollection('清空知识库', async (collection) => {
-      const count = await collection.count();
-      if (!count) return;
-
-      const result = await collection.get({ limit: count, include: [] });
-      for (const ids of chunkArray(result.ids, DELETE_BATCH_SIZE)) {
-        await collection.delete({ ids });
+      for (const ids of chunkArray(documentIds, DELETE_BATCH_SIZE)) {
+        await collection.delete({ where: { documentId: { $in: ids } } });
       }
     });
   }

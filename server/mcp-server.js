@@ -294,12 +294,16 @@ async function deleteDocument(id) {
   return { ok: before > state.documents.length, id };
 }
 
-async function clearDocuments() {
+async function clearDocuments(approvedIds) {
   await ensureKnowledgeState();
-  await knowledgeStore.clear();
-  state.documents = [];
-  state.chunks = [];
-  state.bm25Index = buildBm25Index([]);
+  const ids = new Set(approvedIds ?? state.documents.map(doc => doc.id));
+  if (approvedIds && (ids.size !== state.documents.length || state.documents.some(doc => !ids.has(doc.id)))) {
+    throw createAppError('DOCUMENTS_CHANGED', '确认期间文档列表已变化，未执行清空。请重新核对。', '', 409);
+  }
+  await knowledgeStore.clear([...ids]);
+  state.documents = state.documents.filter(doc => !ids.has(doc.id));
+  state.chunks = state.chunks.filter(chunk => !ids.has(chunk.documentId));
+  state.bm25Index = buildBm25Index(state.chunks);
   return { ok: true };
 }
 
@@ -426,11 +430,11 @@ server.registerTool(
   'clear_knowledge_documents',
   {
     description: '清空知识库中的所有文档与向量索引',
-    inputSchema: z.object({})
+    inputSchema: z.object({ approvedIds: z.array(z.string()).min(1).optional() })
   },
-  async () => {
+  async ({ approvedIds }) => {
     try {
-      return toTextContent(await clearDocuments());
+      return toTextContent(await clearDocuments(approvedIds));
     } catch (error) {
       return toErrorContent(error);
     }

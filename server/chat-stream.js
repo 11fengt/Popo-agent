@@ -110,7 +110,7 @@ export async function readChatCompletionStream(response, onToken) {
 }
 
 export async function runStreamingChat({
-  messages, tools, requestCompletion, executeTool, onEvent, signal, maxToolRounds = 4
+  messages, tools, requestCompletion, executeTool, reviewTool, onEvent, signal, maxToolRounds = 4
 }) {
   const citations = [];
   const executedTools = [];
@@ -142,11 +142,19 @@ export async function runStreamingChat({
     for (const call of toolCalls) {
       signal?.throwIfAborted();
       const args = JSON.parse(call.function.arguments || '{}');
-      onEvent('tool', { id: call.id, name: call.function.name, args, status: 'running' });
+      const review = reviewTool ? await reviewTool(call, args) : {};
       signal?.throwIfAborted();
-      const executed = await executeTool(call);
+      let executed;
+      if (review.status) {
+        const resultPayload = { ok: false, status: review.status, message: review.message };
+        executed = { args, resultPayload, resultText: JSON.stringify(resultPayload), citations: [] };
+      } else {
+        onEvent('tool', { id: call.id, name: call.function.name, args, status: 'running' });
+        signal?.throwIfAborted();
+        executed = await executeTool(call, review.approvedIds);
+      }
       signal?.throwIfAborted();
-      const status = executed.isError ? 'error' : 'success';
+      const status = review.status || (executed.isError ? 'error' : 'success');
       citations.push(...executed.citations);
       executedTools.push({ id: call.id, name: call.function.name, args: executed.args, status, result: executed.resultText });
       onEvent('tool', { id: call.id, name: call.function.name, args: executed.args, status, result: executed.resultPayload });
