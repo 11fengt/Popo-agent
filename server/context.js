@@ -1,6 +1,8 @@
 import { estimateTokens } from './document-processing.js';
 
 // Application input budgets, not the model's advertised window or billed usage.
+export const DEFAULT_INPUT_TOKENS = 32_768;
+export const DEFAULT_RECENT_TOKENS = 16_384;
 const MAX_SUMMARY = 1024;
 const cost = message => 4 + estimateTokens(message.content)
   + (message.tool_calls ? estimateTokens(JSON.stringify(message.tool_calls)) : 0)
@@ -48,7 +50,7 @@ function compactPrompt(summary, turns) {
 // Client sends only complete turns following its saved summary, then the current question.
 // This closure lives for one HTTP request and is reused for every tool round.
 export function createContext({
-  messages, summary: saved, recentLimit = 4096, inputLimit = 16384,
+  messages, summary: saved, recentLimit = DEFAULT_RECENT_TOKENS, inputLimit = DEFAULT_INPUT_TOKENS,
   summarize, emit, signal
 }) {
   const current = messages.at(-1);

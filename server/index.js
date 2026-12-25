@@ -8,7 +8,7 @@ import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { parseUploadedDocument } from './document-processing.js';
 import { runStreamingChat } from './chat-stream.js';
-import { createContext } from './context.js';
+import { createContext, DEFAULT_INPUT_TOKENS, DEFAULT_RECENT_TOKENS } from './context.js';
 import { createApprovalQueue, createToolReviewer } from './approvals.js';
 
 dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
@@ -24,8 +24,8 @@ app.use(cors());
 app.use(express.json({ limit: '4mb' }));
 
 const config = {
-  recentLimit: Math.max(128, Math.floor(Number(process.env.CONTEXT_RECENT_TOKENS) || 4096)),
-  inputLimit: Math.max(4096, Math.floor(Number(process.env.CONTEXT_INPUT_TOKENS) || 16384)),
+  recentLimit: Math.max(128, Math.floor(Number(process.env.CONTEXT_RECENT_TOKENS) || DEFAULT_RECENT_TOKENS)),
+  inputLimit: Math.max(4096, Math.floor(Number(process.env.CONTEXT_INPUT_TOKENS) || DEFAULT_INPUT_TOKENS)),
   apiKey: process.env.QWEN_API_KEY,
   baseUrl: (process.env.QWEN_BASE_URL || 'https://dashscope.aliyuncs.com/compatible-mode/v1').replace(/\/$/, ''),
   model: process.env.QWEN_MODEL || 'qwen-plus',
